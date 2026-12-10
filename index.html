@@ -56,10 +56,12 @@
                     <!-- Form Factor -->
                     <div>
                         <label class="block text-sm font-medium text-neutral-700 mb-2">Form Factor</label>
-                        <div class="grid grid-cols-2 gap-2" id="device-type-group">
-                            <button data-value="phone" class="setting-btn py-2 px-3 border rounded-lg text-sm font-medium transition-all bg-neutral-900 text-white border-neutral-900 shadow-sm">Phone</button>
-                            <button data-value="tablet" class="setting-btn py-2 px-3 border rounded-lg text-sm font-medium transition-all bg-white text-neutral-700 hover:bg-neutral-50">Tablet / iPad</button>
+                        <div class="grid grid-cols-3 gap-2" id="device-type-group">
+                            <button data-value="auto" class="setting-btn py-2 px-3 border rounded-lg text-sm font-medium transition-all bg-neutral-900 text-white border-neutral-900 shadow-sm">Auto</button>
+                            <button data-value="phone" class="setting-btn py-2 px-3 border rounded-lg text-sm font-medium transition-all bg-white text-neutral-700 hover:bg-neutral-50">Phone</button>
+                            <button data-value="tablet" class="setting-btn py-2 px-3 border rounded-lg text-sm font-medium transition-all bg-white text-neutral-700 hover:bg-neutral-50">iPad</button>
                         </div>
+                        <p class="text-xs text-neutral-500 mt-1.5 leading-relaxed">Auto picks iPhone or iPad per image from its proportions, so you can mix both in one batch.</p>
                     </div>
 
                     <!-- Device Style -->
@@ -88,7 +90,8 @@
                             Background Mode
                         </label>
                         <select id="bg-mode-select" class="w-full border border-neutral-300 rounded-lg shadow-sm py-2 px-3 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm bg-white cursor-pointer">
-                            <option value="auto">Auto-detect (Cover old bar)</option>
+                            <option value="smart">Smart erase (keep background)</option>
+                            <option value="auto">Solid box (sampled color)</option>
                             <option value="transparent">Transparent (Overlay only)</option>
                             <option value="white">Solid White</option>
                             <option value="black">Solid Black</option>
@@ -101,12 +104,12 @@
                         </div>
 
                         <p class="text-xs text-neutral-500 mt-2 leading-relaxed">
-                            "Auto-detect" safely samples the background color to draw a solid box hiding messy original status bars.
+                            "Smart erase" removes only the old time and icons and rebuilds the background behind them, so gradients and photos stay intact. Use a solid box if the original bar is very busy.
                         </p>
                     </div>
 
-                    <!-- Height Settings -->
-                    <div>
+                    <!-- Height Settings (Android only; iOS uses real device geometry) -->
+                    <div id="height-container" class="hidden">
                         <div class="flex justify-between items-center mb-2">
                             <label class="block text-sm font-medium text-neutral-700">Status Bar Height</label>
                             <span id="height-display" class="text-xs font-semibold bg-neutral-100 px-2 py-1 rounded text-neutral-600">3.5%</span>
@@ -119,6 +122,17 @@
                     <div>
                         <label class="block text-sm font-medium text-neutral-700 mb-2">Time Display</label>
                         <input type="text" id="time-input" value="9:41" maxlength="10" class="w-full border border-neutral-300 rounded-lg shadow-sm py-2 px-3 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm" />
+                    </div>
+
+                    <!-- iPad options -->
+                    <div id="ipad-options" class="space-y-3 pt-1">
+                        <label class="block text-sm font-medium text-neutral-700">iPad extras</label>
+                        <div>
+                            <label class="block text-xs text-neutral-500 mb-1">Date (leave empty to hide)</label>
+                            <input type="text" id="date-input" value="Tue Jan 9" maxlength="20" class="w-full border border-neutral-300 rounded-lg shadow-sm py-2 px-3 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm" />
+                        </div>
+                        <label class="flex items-center gap-2 text-sm text-neutral-700 cursor-pointer"><input type="checkbox" id="percent-toggle" checked class="accent-blue-600"> Show "100%" next to battery</label>
+                        <label class="flex items-center gap-2 text-sm text-neutral-700 cursor-pointer"><input type="checkbox" id="dots-toggle" checked class="accent-blue-600"> Show multitasking dots (•••)</label>
                     </div>
                 </div>
             </div>
@@ -160,13 +174,16 @@
             let files = [];
             let processedImages = {};
             let settings = {
-                deviceType: 'phone',
+                deviceType: 'auto',
                 osStyle: 'ios',
                 theme: 'auto',
-                bgMode: 'auto',
+                bgMode: 'smart',
                 customBgColor: '#0f172a',
                 heightPercent: 3.5,
-                timeText: '9:41'
+                timeText: '9:41',
+                dateText: 'Tue Jan 9',
+                showPercent: true,
+                showDots: true
             };
             let isProcessing = false;
             let isZipping = false;
@@ -201,183 +218,360 @@
                 heightSlider: document.getElementById('height-slider'),
                 heightDisplay: document.getElementById('height-display'),
                 tabletTip: document.getElementById('tablet-tip'),
+                heightContainer: document.getElementById('height-container'),
+                ipadOptions: document.getElementById('ipad-options'),
+                dateInput: document.getElementById('date-input'),
+                percentToggle: document.getElementById('percent-toggle'),
+                dotsToggle: document.getElementById('dots-toggle'),
                 timeInput: document.getElementById('time-input')
             };
 
-            // --- Core Logic: Drawing Canvas ---
-            const drawStatusBar = (ctx, w, h, currentSettings) => {
+            // --- Core Logic: Device geometry ---
+            // All iOS values are in points (pt) and were measured from real, unedited
+            // device captures (iPhone 6.5" 1242x2688 @3x, iPad Pro 12.9" 2048x2732 @2x)
+            // by fitting vector shapes to the actual pixels.
+            const IOS_LAYOUTS = {
+                phone: {
+                    name: 'iPhone 6.5"',
+                    widthPt: 414,
+                    barHeight: 44,
+                    font: { weight: 600, capHeight: 11.27 },
+                    time: { centerX: 56.67, baseline: 28.33 },
+                    signal: { rightInset: 76.67, bottom: 28.33, barW: 3.33, pitch: 5, heights: [4.0, 6.44, 8.89, 11.33], radius: 0.9 },
+                    wifi: { apexInset: 62.17, apexY: 28.40, thetaDeg: 43.16, radii: [3.515, 5.187, 7.685, 9.343, 11.859] },
+                    battery: { rightInset: 23.81, top: 16.03, w: 23.86, h: 12.97, r: 2.8, stroke: 1, strokeAlpha: 0.4, fillInset: 2, fillR: 1.2, capGap: 1.12, capW: 1.18, capH: 3.57, capR: 0.6, capAlpha: 0.4 },
+                    // Bands (pt) where the old status bar content lives and gets erased
+                    eraseBand: [12, 33],
+                    eraseZones: (W) => [[0, 112], [W - 116, W]]
+                },
+                tablet: {
+                    name: 'iPad',
+                    widthPt: 1024,
+                    barHeight: 24,
+                    font: { weight: 600, capHeight: 8.65 },
+                    time: { inkLeft: 16.5, baseline: 16.0 },
+                    date: { inkGap: 13 },
+                    dots: { spacing: 8, cy: 12, r: 2.5, alpha: 0.5 },
+                    percent: { gapToBattery: 3 },
+                    wifi: { gapToNext: 4.5, gapNoPercent: 5.5, apexY: 16.76, thetaDeg: 45.56, radii: [2.575, 4.246, 6.246, 7.692, 9.728] },
+                    battery: { rightInset: 17.49, top: 5.97, w: 24.05, h: 12.06, r: 3.45, stroke: 1, strokeAlpha: 0.41, fillInset: 2, fillR: 1.49, capGap: 0.89, capW: 1.4, capH: 3.85, capR: 0.75, capAlpha: 0.4 },
+                    eraseBand: [3, 21],
+                    eraseZones: (W) => [[0, 340], [W / 2 - 24, W / 2 + 24], [W - 300, W]]
+                }
+            };
+
+            const FONT_STACK = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro", "Inter", "Helvetica Neue", "Segoe UI", Roboto, Arial, sans-serif';
+
+            const detectForm = (w, h, currentSettings) => {
+                if (currentSettings.deviceType === 'phone' || currentSettings.deviceType === 'tablet') return currentSettings.deviceType;
+                return (w / h) > 0.6 ? 'tablet' : 'phone';
+            };
+
+            // Pixels per point. Native captures are exact (@3x phones, @2x iPads);
+            // resized screenshots fall back to a proportional scale.
+            const pixelScale = (form, w) => {
+                if (form === 'tablet') return w >= 1400 ? 2 : w / 1024;
+                if (w >= 1000) return 3;
+                if (w >= 640) return 2;
+                return w / 414;
+            };
+
+            // Font size that makes the digit "1" exactly the measured cap height
+            const calibratedFont = (ctx, weight, capHeight) => {
+                ctx.font = `${weight} 100px ${FONT_STACK}`;
+                const m = ctx.measureText('1');
+                const inkH = m.actualBoundingBoxAscent + m.actualBoundingBoxDescent;
+                const size = inkH > 0 ? 100 * capHeight / inkH : capHeight / 0.705;
+                return `${weight} ${size}px ${FONT_STACK}`;
+            };
+
+            // --- Background handling ---
+            const luminance = (r, g, b) => 0.299 * r + 0.587 * g + 0.114 * b;
+
+            // Removes only the old glyph pixels inside the given zones and fills them
+            // from the surrounding background, so gradients and photos stay intact.
+            const smartErase = (ctx, w, h, rects, s) => {
+                const dilate = Math.max(1, Math.round(1.2 * s));
+                for (const [x0f, y0f, x1f, y1f] of rects) {
+                    const x0 = Math.max(0, Math.floor(x0f)), y0 = Math.max(0, Math.floor(y0f));
+                    const x1 = Math.min(w, Math.ceil(x1f)), y1 = Math.min(h, Math.ceil(y1f));
+                    const zw = x1 - x0, zh = y1 - y0;
+                    if (zw < 3 || zh < 3) continue;
+                    const img = ctx.getImageData(x0, y0, zw, zh);
+                    const d = img.data;
+                    const idx = (x, y) => (y * zw + x) * 4;
+
+                    // 1. Background estimate: vertical blend between the zone's top and bottom rows
+                    const raw = new Uint8Array(zw * zh);
+                    for (let x = 0; x < zw; x++) {
+                        const t = idx(x, 0), b = idx(x, zh - 1);
+                        for (let y = 1; y < zh - 1; y++) {
+                            const f = y / (zh - 1), p = idx(x, y);
+                            let diff = 0;
+                            for (let c = 0; c < 3; c++) {
+                                const est = d[t + c] * (1 - f) + d[b + c] * f;
+                                diff = Math.max(diff, Math.abs(d[p + c] - est));
+                            }
+                            if (diff > 28) raw[y * zw + x] = 1;
+                        }
+                    }
+                    // 2. Grow the mask to catch anti-aliased glyph edges
+                    const mask = new Uint8Array(zw * zh);
+                    for (let y = 0; y < zh; y++) for (let x = 0; x < zw; x++) {
+                        if (!raw[y * zw + x]) continue;
+                        for (let dy = -dilate; dy <= dilate; dy++) for (let dx = -dilate; dx <= dilate; dx++) {
+                            const xx = x + dx, yy = y + dy;
+                            if (xx > 0 && yy > 0 && xx < zw - 1 && yy < zh - 1) mask[yy * zw + xx] = 1;
+                        }
+                    }
+                    // 3. Fill: vertical interpolation, then smooth (harmonic) relaxation
+                    const buf = new Float32Array(zw * zh * 3);
+                    for (let i = 0; i < zw * zh; i++) for (let c = 0; c < 3; c++) buf[i * 3 + c] = d[i * 4 + c];
+                    for (let x = 0; x < zw; x++) {
+                        let y = 0;
+                        while (y < zh) {
+                            if (!mask[y * zw + x]) { y++; continue; }
+                            const ya = y - 1; let yb = y;
+                            while (yb < zh && mask[yb * zw + x]) yb++;
+                            for (let yy = y; yy < yb; yy++) {
+                                const f = (yy - ya) / (yb - ya);
+                                for (let c = 0; c < 3; c++) buf[(yy * zw + x) * 3 + c] = buf[(ya * zw + x) * 3 + c] * (1 - f) + buf[(Math.min(yb, zh - 1) * zw + x) * 3 + c] * f;
+                            }
+                            y = yb;
+                        }
+                    }
+                    for (let it = 0; it < 40; it++) {
+                        for (let y = 1; y < zh - 1; y++) for (let x = 1; x < zw - 1; x++) {
+                            const i = y * zw + x;
+                            if (!mask[i]) continue;
+                            for (let c = 0; c < 3; c++) {
+                                buf[i * 3 + c] = (buf[(i - 1) * 3 + c] + buf[(i + 1) * 3 + c] + buf[(i - zw) * 3 + c] + buf[(i + zw) * 3 + c]) / 4;
+                            }
+                        }
+                    }
+                    for (let i = 0; i < zw * zh; i++) {
+                        if (!mask[i]) continue;
+                        for (let c = 0; c < 3; c++) d[i * 4 + c] = Math.round(buf[i * 3 + c]);
+                    }
+                    ctx.putImageData(img, x0, y0);
+                }
+            };
+
+            const averageLuminance = (ctx, w, h, rects) => {
+                let sum = 0, n = 0;
+                for (const [x0, y0, x1, y1] of rects) {
+                    const zx = Math.max(0, Math.floor(x0)), zy = Math.max(0, Math.floor(y0));
+                    const zw = Math.min(w, Math.ceil(x1)) - zx, zh = Math.min(h, Math.ceil(y1)) - zy;
+                    if (zw <= 0 || zh <= 0) continue;
+                    const d = ctx.getImageData(zx, zy, zw, zh).data;
+                    for (let i = 0; i < d.length; i += 16) { sum += luminance(d[i], d[i + 1], d[i + 2]); n++; }
+                }
+                return n ? sum / n : 0;
+            };
+
+            const sampledTopColor = (ctx, w, h) => {
+                const y = Math.max(1, Math.floor(h * 0.003));
+                const d = ctx.getImageData(0, y, w, 1).data;
+                const ch = [[], [], []];
+                for (let i = 0; i < d.length; i += 4) for (let c = 0; c < 3; c++) ch[c].push(d[i + c]);
+                return ch.map(a => a.sort((p, q) => p - q)[Math.floor(a.length / 2)]);
+            };
+
+            const hexToRgb = (hex) => {
+                const v = hex.replace('#', '');
+                return [0, 2, 4].map(i => parseInt(v.substring(i, i + 2), 16));
+            };
+
+            // Applies the chosen background mode; returns the RGB the glyph colour should contrast with
+            const prepareBackground = (ctx, w, h, currentSettings, barHeightPx, eraseRects) => {
+                const mode = currentSettings.bgMode;
+                if (mode === 'smart') {
+                    smartErase(ctx, w, h, eraseRects, barHeightPx / 44);
+                    const l = averageLuminance(ctx, w, h, eraseRects);
+                    return [l, l, l];
+                }
+                if (mode === 'transparent') {
+                    const l = averageLuminance(ctx, w, h, eraseRects);
+                    return [l, l, l];
+                }
+                let rgb;
+                if (mode === 'black') rgb = [0, 0, 0];
+                else if (mode === 'white') rgb = [255, 255, 255];
+                else if (mode === 'custom') rgb = hexToRgb(currentSettings.customBgColor);
+                else rgb = sampledTopColor(ctx, w, h); // 'auto' = solid sampled colour
+                ctx.fillStyle = `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+                ctx.fillRect(0, 0, w, barHeightPx);
+                return rgb;
+            };
+
+            const glyphColor = (currentSettings, bgRgb) => {
+                if (currentSettings.theme === 'light') return '#ffffff';
+                if (currentSettings.theme === 'dark') return '#000000';
+                return luminance(...bgRgb) > 150 ? '#000000' : '#ffffff';
+            };
+
+            // --- iOS glyphs (drawn in pt; context is pre-scaled) ---
+            const drawWifi = (ctx, apexX, apexY, theta, radii) => {
+                const a0 = -Math.PI / 2 - theta, a1 = -Math.PI / 2 + theta;
+                const [r0, r1, r2, r3, r4] = radii;
+                ctx.beginPath();
+                ctx.moveTo(apexX, apexY);
+                ctx.arc(apexX, apexY, r0, a0, a1);
+                ctx.closePath();
+                for (const [ri, ro] of [[r1, r2], [r3, r4]]) {
+                    ctx.moveTo(apexX + ri * Math.cos(a0), apexY + ri * Math.sin(a0));
+                    ctx.arc(apexX, apexY, ro, a0, a1);
+                    ctx.arc(apexX, apexY, ri, a1, a0, true);
+                    ctx.closePath();
+                }
+                ctx.fill();
+            };
+
+            const drawBattery = (ctx, x, b) => {
+                const y = b.top;
+                ctx.save();
+                // Outline (inner stroke, semi-transparent like iOS)
+                ctx.globalAlpha = b.strokeAlpha;
+                ctx.beginPath();
+                ctx.roundRect(x, y, b.w, b.h, b.r);
+                ctx.roundRect(x + b.stroke, y + b.stroke, b.w - 2 * b.stroke, b.h - 2 * b.stroke, Math.max(0, b.r - b.stroke));
+                ctx.fill('evenodd');
+                // Terminal cap
+                ctx.globalAlpha = b.capAlpha;
+                ctx.beginPath();
+                ctx.roundRect(x + b.w + b.capGap, y + (b.h - b.capH) / 2, b.capW, b.capH, [0, b.capR, b.capR, 0]);
+                ctx.fill();
+                // Full charge
+                ctx.globalAlpha = 1;
+                ctx.beginPath();
+                ctx.roundRect(x + b.fillInset, y + b.fillInset, b.w - 2 * b.fillInset, b.h - 2 * b.fillInset, b.fillR);
+                ctx.fill();
+                ctx.restore();
+            };
+
+            const drawSignal = (ctx, rightX, sg) => {
+                const n = sg.heights.length;
+                const left = rightX - ((n - 1) * sg.pitch + sg.barW);
+                sg.heights.forEach((bh, i) => {
+                    ctx.beginPath();
+                    ctx.roundRect(left + i * sg.pitch, sg.bottom - bh, sg.barW, bh, sg.radius);
+                    ctx.fill();
+                });
+            };
+
+            const drawIOSStatusBar = (ctx, w, h, currentSettings, form) => {
+                const L = IOS_LAYOUTS[form];
+                const s = pixelScale(form, w);
+                const W = w / s; // canvas width in pt
+                const barPx = L.barHeight * s;
+
+                const eraseRects = L.eraseZones(W).map(([a, b]) => [a * s, L.eraseBand[0] * s, b * s, L.eraseBand[1] * s]);
+                const bg = prepareBackground(ctx, w, h, currentSettings, barPx, eraseRects);
+                const color = glyphColor(currentSettings, bg);
+
+                ctx.save();
+                ctx.scale(s, s);
+                ctx.fillStyle = color;
+                ctx.font = calibratedFont(ctx, L.font.weight, L.font.capHeight);
+                ctx.textBaseline = 'alphabetic';
+                const time = currentSettings.timeText;
+
+                if (form === 'phone') {
+                    ctx.textAlign = 'center';
+                    ctx.fillText(time, L.time.centerX, L.time.baseline);
+
+                    drawBattery(ctx, W - L.battery.rightInset - L.battery.w, L.battery);
+                    drawWifi(ctx, W - L.wifi.apexInset, L.wifi.apexY, L.wifi.thetaDeg * Math.PI / 180, L.wifi.radii);
+                    drawSignal(ctx, W - L.signal.rightInset, L.signal);
+                } else {
+                    // Time (left aligned on the ink of a leading "1", like the real capture)
+                    ctx.textAlign = 'left';
+                    const one = ctx.measureText('1');
+                    const originX = L.time.inkLeft + one.actualBoundingBoxLeft;
+                    ctx.fillText(time, originX, L.time.baseline);
+                    const tm = ctx.measureText(time);
+                    const timeInkRight = originX + tm.actualBoundingBoxRight;
+
+                    const dateText = (currentSettings.dateText || '').trim();
+                    if (dateText) {
+                        const dm = ctx.measureText(dateText);
+                        ctx.fillText(dateText, timeInkRight + L.date.inkGap + dm.actualBoundingBoxLeft, L.time.baseline);
+                    }
+
+                    if (currentSettings.showDots) {
+                        ctx.save();
+                        ctx.globalAlpha = L.dots.alpha;
+                        for (const k of [-1, 0, 1]) {
+                            ctx.beginPath();
+                            ctx.arc(W / 2 + k * L.dots.spacing, L.dots.cy, L.dots.r, 0, Math.PI * 2);
+                            ctx.fill();
+                        }
+                        ctx.restore();
+                    }
+
+                    const batX = W - L.battery.rightInset - L.battery.w;
+                    drawBattery(ctx, batX, L.battery);
+
+                    let nextLeft = batX;
+                    if (currentSettings.showPercent) {
+                        ctx.textAlign = 'left';
+                        const pct = '100%';
+                        const pm = ctx.measureText(pct);
+                        const inkRight = batX - L.percent.gapToBattery;
+                        const originL = inkRight - pm.actualBoundingBoxRight;
+                        ctx.fillText(pct, originL, L.time.baseline);
+                        nextLeft = originL - pm.actualBoundingBoxLeft;
+                    }
+                    const gap = currentSettings.showPercent ? L.wifi.gapToNext : L.wifi.gapNoPercent;
+                    const theta = L.wifi.thetaDeg * Math.PI / 180;
+                    const halfW = L.wifi.radii[4] * Math.sin(theta);
+                    drawWifi(ctx, nextLeft - gap - halfW, L.wifi.apexY, theta, L.wifi.radii);
+                }
+                ctx.restore();
+                return `${L.name} · @${Math.round(s * 100) / 100}x`;
+            };
+
+            // --- Android (unchanged legacy renderer, sized by the height slider) ---
+            const drawAndroidStatusBar = (ctx, w, h, currentSettings) => {
                 const barHeight = h * (currentSettings.heightPercent / 100);
                 const ref = Math.min(w, h);
-                
-                // Sample pixel near the absolute top edge
-                const sampleX = Math.floor(w * 0.1); 
-                const sampleY = Math.max(2, Math.floor(h * 0.005)); 
-                const topPixel = ctx.getImageData(sampleX, sampleY, 1, 1).data;
-                const pixelRgb = [topPixel[0], topPixel[1], topPixel[2]];
-
-                // Draw Background
-                if (currentSettings.bgMode !== 'transparent') {
-                    let bgColor = 'transparent';
-                    if (currentSettings.bgMode === 'black') bgColor = '#000000';
-                    if (currentSettings.bgMode === 'white') bgColor = '#ffffff';
-                    if (currentSettings.bgMode === 'custom') bgColor = currentSettings.customBgColor;
-                    if (currentSettings.bgMode === 'auto') {
-                        bgColor = `rgb(${pixelRgb[0]}, ${pixelRgb[1]}, ${pixelRgb[2]})`;
-                    }
-                    ctx.fillStyle = bgColor;
-                    ctx.fillRect(0, 0, w, barHeight);
-                }
-
-                // Determine Text/Icon Color
-                let color = '#ffffff';
-                if (currentSettings.theme === 'light') color = '#ffffff';
-                else if (currentSettings.theme === 'dark') color = '#000000';
-                else { // 'auto'
-                    let evalRgb = pixelRgb;
-                    if (currentSettings.bgMode === 'black') evalRgb = [0, 0, 0];
-                    if (currentSettings.bgMode === 'white') evalRgb = [255, 255, 255];
-                    if (currentSettings.bgMode === 'custom') {
-                        const hex = currentSettings.customBgColor.replace('#', '');
-                        evalRgb = [
-                            parseInt(hex.substring(0, 2), 16),
-                            parseInt(hex.substring(2, 4), 16),
-                            parseInt(hex.substring(4, 6), 16)
-                        ];
-                    }
-                    const luminance = 0.299 * evalRgb[0] + 0.587 * evalRgb[1] + 0.114 * evalRgb[2];
-                    color = luminance > 128 ? '#000000' : '#ffffff';
-                }
-
+                const band = [[0, 0, w, barHeight]];
+                const bgSettings = currentSettings.bgMode === 'smart' ? { ...currentSettings, bgMode: 'auto' } : currentSettings;
+                const bg = prepareBackground(ctx, w, h, bgSettings, barHeight, band);
+                const color = glyphColor(currentSettings, bg);
                 ctx.fillStyle = color;
                 ctx.strokeStyle = color;
 
-                // Padding and Font size
-                const paddingMultiplier = currentSettings.deviceType === 'tablet' ? 0.02 : 0.06;
-                const padding = ref * paddingMultiplier;
+                const padding = ref * (currentSettings.deviceType === 'tablet' ? 0.02 : 0.06);
                 const fontSize = barHeight * 0.45;
-                
-                // 1. Draw Time
-                ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
-                if (currentSettings.osStyle === 'android') {
-                    ctx.font = `500 ${fontSize}px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif`;
-                }
+                ctx.font = `500 ${fontSize}px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif`;
                 ctx.textBaseline = 'middle';
                 ctx.textAlign = 'center';
                 const timeX = padding * 1.5;
-                const timeY = barHeight * 0.55; 
+                const timeY = barHeight * 0.55;
                 ctx.fillText(currentSettings.timeText, timeX, timeY);
 
-                // Right Side Setup
                 const rightPadding = w - padding * 1.5;
-                ctx.lineCap = 'round';
-                ctx.lineJoin = 'round';
+                const iconSpacing = fontSize * 0.35;
+                const batW = fontSize * 0.45, batH = fontSize * 0.75;
+                const batX = rightPadding - batW, batY = timeY - batH / 2;
+                ctx.beginPath(); ctx.roundRect(batX, batY, batW, batH, batW * 0.15); ctx.fill();
+                const capW = batW * 0.4, capH = fontSize * 0.12;
+                ctx.beginPath(); ctx.roundRect(batX + (batW - capW) / 2, batY - capH + 0.5, capW, capH, 1); ctx.fill();
+                const wifiR = fontSize * 0.65;
+                const wifiW = wifiR * Math.sin(Math.PI / 4) * 2;
+                const wifiX = batX - iconSpacing - wifiW / 2;
+                const wifiY = batY + batH - fontSize * 0.05;
+                ctx.beginPath(); ctx.moveTo(wifiX, wifiY); ctx.arc(wifiX, wifiY, wifiR, Math.PI * 1.25, Math.PI * 1.75); ctx.closePath(); ctx.fill();
+                const cellW = fontSize * 0.6, cellH = fontSize * 0.6;
+                const cellX = wifiX - (wifiW / 2) - iconSpacing - cellW;
+                ctx.beginPath(); ctx.moveTo(cellX, wifiY); ctx.lineTo(cellX + cellW, wifiY); ctx.lineTo(cellX + cellW, wifiY - cellH); ctx.closePath(); ctx.fill();
+                return 'Android';
+            };
 
-                if (currentSettings.osStyle === 'android') {
-                    // --- ANDROID STYLE ---
-                    const iconSpacing = fontSize * 0.35;
-
-                    // Battery (Vertical solid)
-                    const batW = fontSize * 0.45;
-                    const batH = fontSize * 0.75;
-                    const batX = rightPadding - batW;
-                    const batY = timeY - batH / 2;
-                    
-                    ctx.beginPath();
-                    ctx.roundRect(batX, batY, batW, batH, batW * 0.15);
-                    ctx.fill();
-                    
-                    const capW = batW * 0.4;
-                    const capH = fontSize * 0.12;
-                    ctx.beginPath();
-                    ctx.roundRect(batX + (batW - capW) / 2, batY - capH + 0.5, capW, capH, 1);
-                    ctx.fill();
-
-                    // Wi-Fi (Solid wedge)
-                    const wifiR = fontSize * 0.65;
-                    const wifiW = wifiR * Math.sin(Math.PI / 4) * 2;
-                    const wifiX = batX - iconSpacing - wifiW / 2;
-                    const wifiY = batY + batH - fontSize * 0.05; 
-                    
-                    ctx.beginPath();
-                    ctx.moveTo(wifiX, wifiY);
-                    ctx.arc(wifiX, wifiY, wifiR, Math.PI * 1.25, Math.PI * 1.75);
-                    ctx.closePath();
-                    ctx.fill();
-
-                    // Cellular Signal (Solid right triangle)
-                    const cellW = fontSize * 0.6;
-                    const cellH = fontSize * 0.6;
-                    const cellX = wifiX - (wifiW / 2) - iconSpacing - cellW;
-                    const cellY = wifiY; 
-                    
-                    ctx.beginPath();
-                    ctx.moveTo(cellX, cellY);
-                    ctx.lineTo(cellX + cellW, cellY); 
-                    ctx.lineTo(cellX + cellW, cellY - cellH); 
-                    ctx.closePath();
-                    ctx.fill();
-                } else {
-                    // --- IOS STYLE ---
-                    // Battery Outline and Fill Config
-                    const batW = fontSize * 1.55;
-                    const batH = fontSize * 0.72;
-                    const batX = rightPadding - batW;
-                    const batY = timeY - batH / 2;
-                    const batLineWidth = Math.max(1.2, fontSize * 0.06);
-                    
-                    // Native iOS battery border and cap are slightly transparent
-                    ctx.globalAlpha = 0.35;
-                    ctx.lineWidth = batLineWidth;
-                    
-                    // 1. Draw Outline
-                    ctx.beginPath();
-                    ctx.roundRect(batX, batY, batW, batH, batH * 0.22);
-                    ctx.stroke();
-                    
-                    // 2. Draw Cap
-                    ctx.beginPath();
-                    const capW = batW * 0.08;
-                    const capH = batH * 0.35;
-                    // Position it exactly touching the outer edge of the stroke (batX + batW + batLineWidth/2)
-                    ctx.roundRect(batX + batW + (batLineWidth / 2), timeY - capH / 2, capW, capH, [0, capH / 2, capH / 2, 0]);
-                    ctx.fill();
-                    
-                    // 3. Draw Inner Fill (Full opacity)
-                    ctx.globalAlpha = 1.0;
-                    ctx.beginPath();
-                    const fillPad = batLineWidth + (fontSize * 0.04);
-                    ctx.roundRect(batX + fillPad, batY + fillPad, batW - fillPad * 2, batH - fillPad * 2, batH * 0.08);
-                    ctx.fill();
-
-                    // Wi-Fi
-                    const wifiX = batX - fontSize * 1.1; 
-                    const wifiY = timeY + fontSize * 0.25;
-                    ctx.lineWidth = Math.max(1.2, fontSize * 0.1);
-                    
-                    ctx.beginPath();
-                    ctx.arc(wifiX, wifiY, ctx.lineWidth * 0.8, 0, Math.PI * 2);
-                    ctx.fill();
-                    
-                    const arcSpacing = fontSize * 0.22;
-                    for (let i = 1; i <= 3; i++) {
-                        ctx.beginPath();
-                        ctx.arc(wifiX, wifiY, arcSpacing * i, Math.PI * 1.25, Math.PI * 1.75);
-                        ctx.stroke();
-                    }
-
-                    // Cellular Signal
-                    const cellW = fontSize * 0.15;
-                    const cellSpacing = cellW * 1.2;
-                    const cellBaseX = wifiX - fontSize * 1.3; 
-                    
-                    for (let i = 0; i < 4; i++) {
-                        const barH = fontSize * (0.3 + (i * 0.15));
-                        ctx.beginPath();
-                        const xPos = cellBaseX - ((3 - i) * (cellW + cellSpacing));
-                        ctx.roundRect(xPos, timeY + (fontSize * 0.3) - barH, cellW, barH, cellW / 2);
-                        ctx.fill();
-                    }
-                }
+            const drawStatusBar = (ctx, w, h, currentSettings) => {
+                if (currentSettings.osStyle === 'android') return drawAndroidStatusBar(ctx, w, h, currentSettings);
+                return drawIOSStatusBar(ctx, w, h, currentSettings, detectForm(w, h, currentSettings));
             };
 
             const processImage = (fileObj) => {
@@ -387,13 +581,13 @@
                         const canvas = document.createElement('canvas');
                         canvas.width = img.width;
                         canvas.height = img.height;
-                        const ctx = canvas.getContext('2d');
-                        
+                        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
                         ctx.drawImage(img, 0, 0);
-                        drawStatusBar(ctx, img.width, img.height, settings);
-                        
+                        const label = drawStatusBar(ctx, img.width, img.height, settings);
+
                         const mimeType = fileObj.file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
-                        resolve(canvas.toDataURL(mimeType, 1.0));
+                        resolve({ url: canvas.toDataURL(mimeType, 1.0), label });
                     };
                     img.src = fileObj.originalUrl;
                 });
@@ -478,6 +672,12 @@
                     UI.customColorContainer.classList.add('hidden');
                 }
 
+                UI.heightContainer.classList.toggle('hidden', settings.osStyle !== 'android');
+                UI.ipadOptions.classList.toggle('hidden', settings.osStyle === 'android' || settings.deviceType === 'phone');
+                UI.dateInput.value = settings.dateText;
+                UI.percentToggle.checked = settings.showPercent;
+                UI.dotsToggle.checked = settings.showDots;
+
                 if (settings.deviceType === 'tablet') {
                     UI.tabletTip.classList.remove('hidden');
                 } else {
@@ -490,7 +690,8 @@
                 
                 files.forEach(fileObj => {
                     const isProcessed = !!processedImages[fileObj.id];
-                    const imgSrc = isProcessed ? processedImages[fileObj.id] : '';
+                    const imgSrc = isProcessed ? processedImages[fileObj.id].url : '';
+                    const deviceLabel = isProcessed ? processedImages[fileObj.id].label : '';
                     
                     const card = document.createElement('div');
                     card.className = "bg-white rounded-xl shadow-sm border border-neutral-200 overflow-hidden flex flex-col group";
@@ -514,8 +715,8 @@
                             <p class="text-xs font-medium text-neutral-600 truncate mr-2" title="${fileObj.name}">
                                 ${fileObj.name}
                             </p>
-                            <span class="text-[10px] uppercase font-bold tracking-wider text-green-600 bg-green-50 px-2 py-1 rounded-full whitespace-nowrap">
-                                ${isProcessed ? 'Processed' : 'Loading'}
+                            <span class="text-[10px] font-bold tracking-wide text-green-600 bg-green-50 px-2 py-1 rounded-full whitespace-nowrap">
+                                ${isProcessed ? deviceLabel : 'Loading'}
                             </span>
                         </div>
                     `;
@@ -559,7 +760,7 @@
             };
 
             const downloadSingleImage = (id) => {
-                const url = processedImages[id];
+                const url = processedImages[id] && processedImages[id].url;
                 const fileObj = files.find(f => f.id === id);
                 if (!url || !fileObj) return;
                 
@@ -573,7 +774,7 @@
 
             const downloadZip = async () => {
                 if (files.length === 0) return;
-                setIsZipping = true;
+                isZipping = true;
                 updateHeaderUI();
                 
                 UI.processingText.textContent = 'Creating ZIP file...';
@@ -583,7 +784,7 @@
                     const zip = new JSZip();
 
                     for (const fileObj of files) {
-                        const dataUrl = processedImages[fileObj.id];
+                        const dataUrl = processedImages[fileObj.id] && processedImages[fileObj.id].url;
                         if (!dataUrl) continue;
                         const base64Data = dataUrl.split(',')[1];
                         const finalName = `aso-ready-${fileObj.name}`;
@@ -604,7 +805,7 @@
                     console.error("Failed to generate ZIP", error);
                     alert("Failed to generate ZIP file.");
                 } finally {
-                    setIsZipping = false;
+                    isZipping = false;
                     UI.processingIndicator.classList.add('hidden');
                     updateHeaderUI();
                 }
@@ -658,7 +859,7 @@
                     
                     if (group === 'device-type-group') {
                         settings.deviceType = value;
-                        settings.heightPercent = value === 'tablet' ? 2.2 : 3.5;
+                        if (value !== 'auto') settings.heightPercent = value === 'tablet' ? 2.2 : 3.5;
                     } else if (group === 'os-style-group') {
                         settings.osStyle = value;
                     } else if (group === 'theme-group') {
@@ -706,6 +907,14 @@
                     runProcessing();
                 }, 400);
             });
+
+            UI.dateInput.addEventListener('input', (e) => {
+                settings.dateText = e.target.value;
+                clearTimeout(timeoutId);
+                timeoutId = setTimeout(runProcessing, 400);
+            });
+            UI.percentToggle.addEventListener('change', (e) => { settings.showPercent = e.target.checked; runProcessing(); });
+            UI.dotsToggle.addEventListener('change', (e) => { settings.showDots = e.target.checked; runProcessing(); });
 
             // Grid Actions (Event Delegation)
             UI.imageGrid.addEventListener('click', (e) => {
